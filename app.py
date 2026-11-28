@@ -1,0 +1,601 @@
+import json
+import os
+import re
+import time
+import unicodedata
+from datetime import datetime, timezone, timedelta
+
+import requests
+from flask import Flask, request, send_from_directory
+
+VN_TZ = timezone(timedelta(hours=7))
+
+
+def now_vn():
+    return datetime.now(VN_TZ)
+
+
+env_path = os.path.join(os.path.dirname(__file__), ".env")
+if os.path.exists(env_path):
+    with open(env_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip())
+
+app = Flask(__name__)
+
+DEFAULT_TOKEN = (
+    "QJFui9vie8HNdqt8qdvqTIzpotE5h99uHrzoANf9R3l9H6Cs1Ow+8IHZhi7d9BoSmgSH6ZRL9zGOS+w4he44gzrucPH5hSk7aqZyY0XMhjgEUAM0mbqc1rCLNDqSJcSUd7WouvPghTJ0+peyc/EpggdB04t89/1O/w1cDnyilFU="
+)
+LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", DEFAULT_TOKEN).strip()
+BASE_URL = os.environ.get("BASE_URL", "").strip().rstrip("/")
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+
+REPO_OWNER = os.environ.get("GITHUB_REPO_OWNER", "nguyenngoctantgdd42852-web").strip()
+REPO_NAME = os.environ.get("GITHUB_REPO_NAME", "bhx-khu-vuc-dashboard").strip()
+REPO_BRANCH = os.environ.get("GITHUB_REPO_BRANCH", "main").strip()
+
+MONTH_REPO_OWNER = os.environ.get("MONTH_GITHUB_OWNER", REPO_OWNER).strip()
+MONTH_REPO_NAME = os.environ.get("MONTH_GITHUB_REPO", "bhx-thang-dashboard").strip()
+MONTH_REPO_BRANCH = os.environ.get("MONTH_GITHUB_BRANCH", "main").strip()
+MONTH_IMAGE_REPO_PATH = os.environ.get("MONTH_IMAGE_PATH", "rtthangkhuvuc.png").strip().lstrip("/")
+MONTH_STORE_FOLDER = os.environ.get("MONTH_STORE_FOLDER", "stores").strip().strip("/") or "stores"
+
+STATIC_DIR = os.environ.get("STATIC_DIR", os.path.join(os.path.dirname(__file__), "static")).strip()
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+os.makedirs(STATIC_DIR, exist_ok=True)
+
+CMD_COOLDOWN_SECONDS = int(os.environ.get("CMD_COOLDOWN_SECONDS", "180"))
+COOLDOWN_FILE = os.path.join(STATIC_DIR, "cooldown_state.json")
+
+STORE_NAMES = {
+    "ngogiakham": "NGÔ GIA KHẢM",
+    "vinhhai": "VĨNH HẢI",
+    "171d24": "171 Đ2/4",
+    "tubong": "TU BÔNG",
+    "vanthang": "VẠN THẮNG",
+    "lacan": "LẠC AN",
+    "thongnhat": "THỐNG NHẤT",
+    "ninhthuy": "NINH THỦY",
+    "24ninhhoa": "2/4 NINH HOA",
+    "chobau": "CHỢ BẦU",
+    "nguyenhue": "NGUYỄN HUỆ",
+    "binhthanh": "BÌNH THÀNH",
+    "vinhluong": "VĨNH LƯƠNG",
+    "ninhphung": "NINH PHỤNG",
+    "ninhsim": "NINH SIM",
+    "ninhhiep": "NINH HIỆP",
+    "ninhdiem": "NINH DIÊM",
+    "113d24": "113 Đ2/4",
+    "vanninh": "VẠN NINH",
+    "doclet": "DỐC LẾT",
+    "giamy": "GIA MỸ",
+    "nguyenxien": "NGUYỄN XIỂN",
+    "thachthanh": "THẠCH THÀNH",
+    "tranquycap": "TRẦN QUÝ CÁP",
+    "maixuanthuong": "MAI XUÂN THƯỞNG",
+    "duonghienquyen": "DƯƠNG HIẾN QUYỀN",
+    "288d24": "288 Đ2/4",
+}
+
+STORE_ALIASES = {
+    "171duong24": "171d24",
+    "113duong24": "113d24",
+    "288duong24": "288d24",
+    "24ninhhoakhanhhoa": "24ninhhoa",
+}
+
+
+def normalize_cmd(text: str) -> str:
+    s = (text or "").strip().lower().replace("đ", "d")
+    s = unicodedata.normalize("NFD", s)
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    return re.sub(r"[^a-z0-9]", "", s)
+
+
+def resolve_store_key(raw_token: str) -> str:
+    k = normalize_cmd(raw_token)
+    if k in STORE_ALIASES:
+        return STORE_ALIASES[k]
+    if k in STORE_NAMES:
+        return k
+    return k
+
+
+def _github_headers() -> dict:
+    headers = {
+        "Accept": "application/vnd.github.v3.raw",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if GITHUB_TOKEN:
+        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+    return headers
+
+
+def sync_dashboard_from_github(
+    repo_path: str,
+    local_filename: str,
+    owner: str = REPO_OWNER,
+    repo: str = REPO_NAME,
+    branch: str = REPO_BRANCH,
+):
+    url = f"https://api.github.com/repos/{owner}/{repo}/contents/{repo_path}?ref={branch}"
+    try:
+        resp = requests.get(url, headers=_github_headers(), timeout=25)
+        if resp.status_code == 200 and resp.content:
+            local_path = os.path.join(STATIC_DIR, local_filename)
+            with open(local_path, "wb") as f:
+                f.write(resp.content)
+            return local_path
+    except Exception:
+        pass
+    return None
+
+
+def _extract_ddmm_hhmm_from_text(text: str):
+    if not text:
+        return None
+    m = re.search(
+        r"\b([01]?\d|2[0-3]):([0-5]\d)\s+([0-3]?\d)/([01]?\d)(?:/(\d{2,4}))?\b",
+        text,
+    )
+    if m:
+        hh, mm, dd, mo = m.group(1).zfill(2), m.group(2).zfill(2), m.group(3).zfill(2), m.group(4).zfill(2)
+        return f"{dd}/{mo}", f"{hh}:{mm}"
+
+    m2 = re.search(
+        r"\b([0-3]?\d)/([01]?\d)(?:/(\d{2,4}))?\s+([01]?\d|2[0-3]):([0-5]\d)\b",
+        text,
+    )
+    if m2:
+        dd, mo, hh, mm = m2.group(1).zfill(2), m2.group(2).zfill(2), m2.group(4).zfill(2), m2.group(5).zfill(2)
+        return f"{dd}/{mo}", f"{hh}:{mm}"
+    return None
+
+
+def _get_github_file_last_commit_dt_vn(
+    repo_path: str,
+    owner: str = REPO_OWNER,
+    repo: str = REPO_NAME,
+    branch: str = REPO_BRANCH,
+    extra_sidecars=None,
+):
+    base_no_ext, _ = os.path.splitext(repo_path)
+    sidecar_candidates = [
+        f"{base_no_ext}.json",
+        f"{base_no_ext}.txt",
+        "summary_ngay.json",
+        "summary_thang.json",
+        "metadata.json",
+        "meta.json",
+    ]
+    if extra_sidecars:
+        sidecar_candidates = list(extra_sidecars) + sidecar_candidates
+
+    for cand in sidecar_candidates:
+        try:
+            url = f"https://api.github.com/repos/{owner}/{repo}/contents/{cand}?ref={branch}"
+            resp = requests.get(url, headers=_github_headers(), timeout=15)
+            if resp.status_code == 200 and resp.text:
+                parsed = _extract_ddmm_hhmm_from_text(resp.text)
+                if parsed:
+                    return parsed
+        except Exception:
+            pass
+
+    try:
+        commits_url = f"https://api.github.com/repos/{owner}/{repo}/commits"
+        resp = requests.get(
+            commits_url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                **({"Authorization": f"Bearer {GITHUB_TOKEN}"} if GITHUB_TOKEN else {}),
+            },
+            params={"path": repo_path, "sha": branch, "per_page": 1},
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            items = resp.json() or []
+            if items:
+                commit_obj = (items[0] or {}).get("commit") or {}
+                author_date = ((commit_obj.get("author") or {}).get("date")) or (
+                    (commit_obj.get("committer") or {}).get("date")
+                )
+                if author_date:
+                    dt_utc = datetime.fromisoformat(author_date.replace("Z", "+00:00"))
+                    dt_vn = dt_utc.astimezone(VN_TZ)
+                    return dt_vn.strftime("%d/%m"), dt_vn.strftime("%H:%M")
+    except Exception:
+        pass
+
+    return None
+
+
+def get_dashboard_datetime_label(
+    repo_path: str = "rtkhuvuc.png",
+    owner: str = REPO_OWNER,
+    repo: str = REPO_NAME,
+    branch: str = REPO_BRANCH,
+    extra_sidecars=None,
+):
+    found = _get_github_file_last_commit_dt_vn(
+        repo_path,
+        owner=owner,
+        repo=repo,
+        branch=branch,
+        extra_sidecars=extra_sidecars,
+    )
+    if found:
+        return found
+    n = now_vn()
+    return n.strftime("%d/%m"), n.strftime("%H:%M")
+
+
+def build_view_url(key_or_area: str, ver: str) -> str:
+    if BASE_URL and BASE_URL.startswith("https://") and "your-tunnel" not in BASE_URL:
+        return f"{BASE_URL}/view/{key_or_area}?v={ver}"
+    if key_or_area == "khuvuc":
+        return f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/{REPO_BRANCH}/rtkhuvuc.png?v={ver}"
+    if key_or_area == "thang_khuvuc":
+        return f"https://raw.githubusercontent.com/{MONTH_REPO_OWNER}/{MONTH_REPO_NAME}/{MONTH_REPO_BRANCH}/{MONTH_IMAGE_REPO_PATH}?v={ver}"
+    if key_or_area.startswith("thang_"):
+        skey = key_or_area[len("thang_"):]
+        return f"https://raw.githubusercontent.com/{MONTH_REPO_OWNER}/{MONTH_REPO_NAME}/{MONTH_REPO_BRANCH}/{MONTH_STORE_FOLDER}/rtthang{skey}.png?v={ver}"
+    return f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/{REPO_BRANCH}/stores/rt{key_or_area}.png?v={ver}"
+
+
+def build_rtngay_links_message() -> str:
+    ddmm, hhmm = get_dashboard_datetime_label(
+        repo_path="rtkhuvuc.png",
+        owner=REPO_OWNER,
+        repo=REPO_NAME,
+        branch=REPO_BRANCH,
+        extra_sidecars=["summary_ngay.json"],
+    )
+    ver = now_vn().strftime("%Y%m%d%H%M%S")
+    lines = [
+        f"TÂN CẬP NHẬT DOANH THU NGÀY {ddmm} KHU VỰC VÀ SIÊU THỊ LÚC {hhmm}",
+        f"- KHU VỰC: {build_view_url('khuvuc', ver)}",
+    ]
+    for skey, sname in STORE_NAMES.items():
+        lines.append(f"- {sname}: {build_view_url(skey, ver)}")
+    return "\n".join(lines)
+
+
+def build_rtthang_links_message() -> str:
+    ddmm, hhmm = get_dashboard_datetime_label(
+        repo_path=MONTH_IMAGE_REPO_PATH,
+        owner=MONTH_REPO_OWNER,
+        repo=MONTH_REPO_NAME,
+        branch=MONTH_REPO_BRANCH,
+        extra_sidecars=["summary_thang.json"],
+    )
+    ver = now_vn().strftime("%Y%m%d%H%M%S")
+    lines = [
+        f"TÂN CẬP NHẬT DOANH THU THÁNG {ddmm} KHU VỰC VÀ SIÊU THỊ LÚC {hhmm}",
+        f"- KHU VỰC THÁNG: {build_view_url('thang_khuvuc', ver)}",
+    ]
+    for skey, sname in STORE_NAMES.items():
+        lines.append(f"- {sname} (THÁNG): {build_view_url(f'thang_{skey}', ver)}")
+    return "\n".join(lines)
+
+
+def render_dashboard_viewer_html(title: str, img_url: str, key_or_area: str, ver: str) -> str:
+    is_month = str(key_or_area).startswith("thang")
+    kv_target = "thang_khuvuc" if is_month else "khuvuc"
+    kv_active = "active" if key_or_area in {"khuvuc", "thang_khuvuc"} else ""
+    nav_items = [f'<a href="/view/{kv_target}?v={ver}" class="{kv_active}">KHU VỰC</a>']
+
+    for skey, sname in STORE_NAMES.items():
+        target = f"thang_{skey}" if is_month else skey
+        active_cls = "active" if key_or_area == target else ""
+        nav_items.append(f'<a href="/view/{target}?v={ver}" class="{active_cls}">{sname}</a>')
+    nav_html = "\n      ".join(nav_items)
+
+    return f"""<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{title}</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      background: #111827;
+      color: #f9fafb;
+    }}
+    header {{
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      background: #1f2937;
+      border-bottom: 1px solid #374151;
+      padding: 12px 16px;
+    }}
+    .title {{
+      font-size: 16px;
+      font-weight: 700;
+      margin-bottom: 8px;
+    }}
+    .nav {{
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+    }}
+    .nav a {{
+      flex: 0 0 auto;
+      text-decoration: none;
+      color: #d1d5db;
+      background: #374151;
+      padding: 6px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+    }}
+    .nav a.active {{
+      background: #16a34a;
+      color: #ffffff;
+    }}
+    main {{
+      padding: 16px;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }}
+    img {{
+      max-width: 100%;
+      height: auto;
+      border-radius: 8px;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.45);
+      background: #ffffff;
+    }}
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title">{title}</div>
+    <div class="nav">
+      {nav_html}
+    </div>
+  </header>
+  <main>
+    <img src="{img_url}" alt="{title}">
+  </main>
+</body>
+</html>"""
+
+
+def _validate_line_config(require_base_url: bool = True) -> bool:
+    if not LINE_CHANNEL_ACCESS_TOKEN:
+        return False
+    if require_base_url:
+        if not BASE_URL or not BASE_URL.startswith("https://") or "your-tunnel" in BASE_URL:
+            return False
+    return True
+
+
+def _send_line_messages(target_id: str, messages: list, reply_token: str = ""):
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {LINE_CHANNEL_ACCESS_TOKEN}",
+    }
+    if reply_token:
+        resp = requests.post(
+            "https://api.line.me/v2/bot/message/reply",
+            headers=headers,
+            json={"replyToken": reply_token, "messages": messages},
+            timeout=30,
+        )
+        if resp.status_code == 200:
+            return
+    resp = requests.post(
+        "https://api.line.me/v2/bot/message/push",
+        headers=headers,
+        json={"to": target_id, "messages": messages},
+        timeout=30,
+    )
+    resp.raise_for_status()
+
+
+def send_text_only(target_id: str, text_content: str, reply_token: str = ""):
+    if not _validate_line_config(require_base_url=False):
+        return
+    _send_line_messages(
+        target_id,
+        [{"type": "text", "text": text_content[:4900]}],
+        reply_token=reply_token,
+    )
+
+
+def send_single_link_message(target_id: str, title: str, link_url: str, reply_token: str = ""):
+    if not _validate_line_config(require_base_url=False):
+        return
+    msg = f"{title}\n{link_url}"
+    _send_line_messages(
+        target_id,
+        [{"type": "text", "text": msg[:4900]}],
+        reply_token=reply_token,
+    )
+
+
+def _load_cmd_cooldowns() -> dict:
+    if not os.path.exists(COOLDOWN_FILE):
+        return {}
+    try:
+        with open(COOLDOWN_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                if isinstance(data.get("cmd"), dict):
+                    return data["cmd"]
+                return {k: v for k, v in data.items() if isinstance(v, (int, float))}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_cmd_cooldowns(cmd_state: dict):
+    try:
+        with open(COOLDOWN_FILE, "w", encoding="utf-8") as f:
+            json.dump({"cmd": cmd_state}, f)
+    except Exception:
+        pass
+
+
+def check_and_mark_cooldown(target_id: str, cmd_clean: str) -> bool:
+    now_ts = time.time()
+    cmd_state = _load_cmd_cooldowns()
+    active_state = {
+        k: float(ts)
+        for k, ts in cmd_state.items()
+        if (now_ts - float(ts or 0)) < CMD_COOLDOWN_SECONDS
+    }
+    cmd_key = f"{target_id}::{cmd_clean}"
+    if cmd_key in active_state:
+        _save_cmd_cooldowns(active_state)
+        return False
+    active_state[cmd_key] = now_ts
+    _save_cmd_cooldowns(active_state)
+    return True
+
+
+def resolve_view_target(raw_text: str):
+    cmd = normalize_cmd(raw_text)
+    if not cmd:
+        return None
+
+    if cmd in {"rtthangkhuvuc", "rtthangkhuvucthang", "rtthangkv", "rtthang"}:
+        return ("rtthangkhuvuc", "BÁO CÁO DOANH THU THÁNG KHU VỰC", "thang_khuvuc")
+
+    for prefix in ("rtthang", "rthang"):
+        if cmd.startswith(prefix) and len(cmd) > len(prefix):
+            store_key = resolve_store_key(cmd[len(prefix):])
+            store_label = STORE_NAMES.get(store_key, store_key.upper())
+            return (f"rtthang{store_key}", f"BÁO CÁO DOANH THU THÁNG - {store_label}", f"thang_{store_key}")
+
+    if not cmd.startswith("rt"):
+        return None
+
+    if cmd in {"rtkhuvuc", "rtkv", "rtngaykhuvuc", "rtngaykv"}:
+        return ("rtkhuvuc", "DASHBOARD NGÀY - KHU VỰC", "khuvuc")
+
+    if len(cmd) > 2:
+        raw_store = cmd[4:] if cmd.startswith("rtngay") and len(cmd) > 6 else cmd[2:]
+        store_key = resolve_store_key(raw_store)
+        store_label = STORE_NAMES.get(store_key, store_key.upper())
+        return (f"rt{store_key}", f"DASHBOARD NGÀY - {store_label}", store_key)
+
+    return None
+
+
+@app.route("/", methods=["GET"])
+def home():
+    return "Bot is running", 200
+
+
+@app.route("/static/<path:filename>")
+def serve_static(filename):
+    resp = send_from_directory(STATIC_DIR, filename)
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return resp
+
+
+@app.route("/view/<target_key>", methods=["GET"])
+def view_dashboard(target_key):
+    key_clean = resolve_store_key(target_key)
+    ver = (request.args.get("v") or now_vn().strftime("%Y%m%d%H%M%S")).strip()
+
+    if key_clean.startswith("thang"):
+        if key_clean in {"thang", "thangkhuvuc", "thangkv", "rtthangkhuvuc"}:
+            repo_path = MONTH_IMAGE_REPO_PATH
+            local_filename = "rtthangkhuvuc.png"
+            title = "DOANH THU THÁNG - KHU VỰC"
+            active_key = "thang_khuvuc"
+            owner, repo, branch = MONTH_REPO_OWNER, MONTH_REPO_NAME, MONTH_REPO_BRANCH
+        else:
+            skey = key_clean[5:] if key_clean.startswith("thang") and len(key_clean) > 5 else key_clean
+            store_label = STORE_NAMES.get(skey, skey.upper())
+            local_filename = f"rtthang{skey}.png"
+            repo_path = f"{MONTH_STORE_FOLDER}/{local_filename}"
+            title = f"DOANH THU THÁNG - {store_label}"
+            active_key = f"thang_{skey}"
+            owner, repo, branch = MONTH_REPO_OWNER, MONTH_REPO_NAME, MONTH_REPO_BRANCH
+    elif key_clean in {"khuvuc", "kv", "rtkhuvuc"}:
+        repo_path = "rtkhuvuc.png"
+        local_filename = "rtkhuvuc.png"
+        title = "DASHBOARD NGÀY - KHU VỰC"
+        active_key = "khuvuc"
+        owner, repo, branch = REPO_OWNER, REPO_NAME, REPO_BRANCH
+    else:
+        store_label = STORE_NAMES.get(key_clean, key_clean.upper())
+        local_filename = f"rt{key_clean}.png"
+        repo_path = f"stores/{local_filename}"
+        title = f"DASHBOARD NGÀY - {store_label}"
+        active_key = key_clean
+        owner, repo, branch = REPO_OWNER, REPO_NAME, REPO_BRANCH
+
+    local_path = os.path.join(STATIC_DIR, local_filename)
+    sync_dashboard_from_github(repo_path, local_filename, owner=owner, repo=repo, branch=branch)
+
+    if os.path.exists(local_path):
+        img_url = f"/static/{local_filename}?v={ver}"
+    else:
+        img_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{repo_path}?v={ver}"
+
+    html = render_dashboard_viewer_html(title, img_url, active_key, ver)
+    return html, 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}
+
+
+@app.route("/webhook", methods=["POST"])
+def webhook():
+    body = request.get_json(silent=True) or {}
+    events = body.get("events", [])
+
+    for event in events:
+        if event.get("type") != "message":
+            continue
+        msg = event.get("message", {})
+        if msg.get("type") != "text":
+            continue
+
+        raw_text = (msg.get("text") or "").strip()
+        reply_token = event.get("replyToken", "")
+        source = event.get("source", {})
+        user_id = source.get("userId", "")
+        target_id = source.get("groupId") or source.get("roomId") or user_id
+        if not target_id:
+            continue
+
+        cmd = normalize_cmd(raw_text)
+
+        if cmd == "rtngay":
+            if not check_and_mark_cooldown(target_id, "rtngay"):
+                continue
+            send_text_only(target_id, build_rtngay_links_message(), reply_token=reply_token)
+            continue
+
+        if cmd == "rtthang":
+            if not check_and_mark_cooldown(target_id, "rtthang"):
+                continue
+            send_text_only(target_id, build_rtthang_links_message(), reply_token=reply_token)
+            continue
+
+        view_target = resolve_view_target(raw_text)
+        if view_target:
+            cmd_clean, title, view_key = view_target
+            if not check_and_mark_cooldown(target_id, cmd_clean):
+                continue
+            ver = now_vn().strftime("%Y%m%d%H%M%S")
+            send_single_link_message(target_id, title, build_view_url(view_key, ver), reply_token=reply_token)
+
+    return "OK", 200
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5050))
+    app.run(host="0.0.0.0", port=port)

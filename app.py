@@ -644,3 +644,223 @@ def send_single_link_message(target_id: str, title: str, link_url: str, reply_to
 
 
 def _load_cmd_cooldowns() -> dict:
+    if not os.path.exists(COOLDOWN_FILE):
+        return {}
+    try:
+        with open(COOLDOWN_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                if isinstance(data.get("cmd"), dict):
+                    return data["cmd"]
+                return {k: v for k, v in data.items() if isinstance(v, (int, float))}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_cmd_cooldowns(cmd_state: dict):
+    try:
+        with open(COOLDOWN_FILE, "w", encoding="utf-8") as f:
+            json.dump({"cmd": cmd_state}, f)
+    except Exception:
+        pass
+
+
+def check_and_mark_cooldown(target_id: str, cmd_clean: str) -> bool:
+    now_ts = time.time()
+    cmd_state = _load_cmd_cooldowns()
+    active_state = {
+        k: float(ts)
+        for k, ts in cmd_state.items()
+        if (now_ts - float(ts or 0)) < CMD_COOLDOWN_SECONDS
+    }
+    cmd_key = f"{target_id}::{cmd_clean}"
+    if cmd_key in active_state:
+        _save_cmd_cooldowns(active_state)
+        return False
+    active_state[cmd_key] = now_ts
+    _save_cmd_cooldowns(active_state)
+    return True
+
+
+def resolve_view_target(raw_text: str):
+    cmd = normalize_cmd(raw_text)
+    if not cmd:
+        return None
+
+    if cmd in {"rtfreshkhuvuc", "rtfreshkv"}:
+        return ("rtfreshkhuvuc", "DASHBOARD FRESH - KHU VỰC", "fresh_khuvuc")
+
+    if cmd.startswith("rtfresh") and len(cmd) > len("rtfresh"):
+        raw_store = cmd[len("rtfresh"):]
+        store_key = resolve_store_key(raw_store)
+        store_label = STORE_NAMES.get(store_key, store_key.upper())
+        return (f"rtfresh{store_key}", f"DASHBOARD FRESH - {store_label}", f"fresh_{store_key}")
+
+    if cmd in {"rtthangkhuvuc", "rtthangkhuvucthang", "rtthangkv", "rtthang"}:
+        mm, _ = get_latest_input_month_day_label()
+        month_num = int(mm) if str(mm).isdigit() else int(now_vn().strftime("%m"))
+        return ("rtthangkhuvuc", f"KV QLTP VĂN LƯỢM - 25191 | BÁO CÁO DOANH THU THÁNG {month_num}", "thang_khuvuc")
+
+    for prefix in ("rtthang", "rthang"):
+        if cmd.startswith(prefix) and len(cmd) > len(prefix):
+            mm, _ = get_latest_input_month_day_label()
+            month_num = int(mm) if str(mm).isdigit() else int(now_vn().strftime("%m"))
+            store_key = resolve_store_key(cmd[len(prefix):])
+            store_label = STORE_NAMES.get(store_key, store_key.upper())
+            return (f"rtthang{store_key}", f"SIÊU THỊ {store_label} | BÁO CÁO DOANH THU THÁNG {month_num}", f"thang_{store_key}")
+
+    if not cmd.startswith("rt"):
+        return None
+
+    if cmd in {"rtkhuvuc", "rtkv", "rtngaykhuvuc", "rtngaykv"}:
+        return ("rtkhuvuc", "DASHBOARD NGÀY - KHU VỰC", "khuvuc")
+
+    if len(cmd) > 2:
+        raw_store = cmd[4:] if cmd.startswith("rtngay") and len(cmd) > 6 else cmd[2:]
+        store_key = resolve_store_key(raw_store)
+        store_label = STORE_NAMES.get(store_key, store_key.upper())
+        return (f"rt{store_key}", f"DASHBOARD NGÀY - {store_label}", store_key)
+
+    return None
+
+
+@app.route("/", methods=["GET"])
+def home():
+    return "Bot is running", 200
+
+
+@app.route("/static/<path:filename>")
+def serve_static(filename):
+    resp = send_from_directory(STATIC_DIR, filename)
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return resp
+
+
+@app.route("/view/<target_key>", methods=["GET"])
+def view_dashboard(target_key):
+    key_clean = resolve_store_key(target_key)
+    ver = (request.args.get("v") or now_vn().strftime("%Y%m%d%H%M%S")).strip()
+
+    if key_clean.startswith("fresh"):
+        if key_clean in {"fresh", "freshkhuvuc", "freshkv", "rtfreshkhuvuc"}:
+            repo_path = FRESH_IMAGE_REPO_PATH
+            local_filename = "fresh_rtfreshkhuvuc.png"
+            title = "DASHBOARD FRESH - KHU VỰC"
+            active_key = "fresh_khuvuc"
+        else:
+            skey = key_clean[5:] if key_clean.startswith("fresh") and len(key_clean) > 5 else key_clean
+            matched_st = None
+            for st in get_fresh_stores_catalog():
+                if st["key"] == skey or st["view_key"] == key_clean:
+                    matched_st = st
+                    break
+            if matched_st:
+                repo_path = matched_st["repo_path"]
+                local_filename = matched_st["local_filename"]
+                title = f"DASHBOARD FRESH - {matched_st['label']}"
+                active_key = matched_st["view_key"]
+            else:
+                store_label = STORE_NAMES.get(skey, skey.upper())
+                repo_path = f"{FRESH_STORE_FOLDER}/{skey}.png"
+                local_filename = f"fresh_{skey}.png"
+                title = f"DASHBOARD FRESH - {store_label}"
+                active_key = f"fresh_{skey}"
+        owner, repo, branch = FRESH_REPO_OWNER, FRESH_REPO_NAME, FRESH_REPO_BRANCH
+    elif key_clean.startswith("thang"):
+        mm, _ = get_latest_input_month_day_label()
+        month_num = int(mm) if str(mm).isdigit() else int(now_vn().strftime("%m"))
+        if key_clean in {"thang", "thangkhuvuc", "thangkv", "rtthangkhuvuc"}:
+            repo_path = MONTH_IMAGE_REPO_PATH
+            local_filename = "rtthangkhuvuc.png"
+            title = f"KV QLTP VĂN LƯỢM - 25191 | BÁO CÁO DOANH THU THÁNG {month_num}"
+            active_key = "thang_khuvuc"
+            owner, repo, branch = MONTH_REPO_OWNER, MONTH_REPO_NAME, MONTH_REPO_BRANCH
+        else:
+            skey = key_clean[5:] if key_clean.startswith("thang") and len(key_clean) > 5 else key_clean
+            store_label = STORE_NAMES.get(skey, skey.upper())
+            local_filename = f"rtthang{skey}.png"
+            repo_path = f"{MONTH_STORE_FOLDER}/{local_filename}"
+            title = f"SIÊU THỊ {store_label} | BÁO CÁO DOANH THU THÁNG {month_num}"
+            active_key = f"thang_{skey}"
+            owner, repo, branch = MONTH_REPO_OWNER, MONTH_REPO_NAME, MONTH_REPO_BRANCH
+    elif key_clean in {"khuvuc", "kv", "rtkhuvuc"}:
+        repo_path = "rtkhuvuc.png"
+        local_filename = "rtkhuvuc.png"
+        title = "DASHBOARD NGÀY - KHU VỰC"
+        active_key = "khuvuc"
+        owner, repo, branch = REPO_OWNER, REPO_NAME, REPO_BRANCH
+    else:
+        store_label = STORE_NAMES.get(key_clean, key_clean.upper())
+        local_filename = f"rt{key_clean}.png"
+        repo_path = f"stores/{local_filename}"
+        title = f"DASHBOARD NGÀY - {store_label}"
+        active_key = key_clean
+        owner, repo, branch = REPO_OWNER, REPO_NAME, REPO_BRANCH
+
+    local_path = os.path.join(STATIC_DIR, local_filename)
+    sync_dashboard_from_github(repo_path, local_filename, owner=owner, repo=repo, branch=branch)
+
+    if os.path.exists(local_path):
+        img_url = f"/static/{local_filename}?v={ver}"
+    else:
+        img_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{repo_path}?v={ver}"
+
+    html = render_dashboard_viewer_html(title, img_url, active_key, ver)
+    return html, 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}
+
+
+@app.route("/webhook", methods=["POST"])
+def webhook():
+    body = request.get_json(silent=True) or {}
+    events = body.get("events", [])
+
+    for event in events:
+        if event.get("type") != "message":
+            continue
+        msg = event.get("message", {})
+        if msg.get("type") != "text":
+            continue
+
+        raw_text = (msg.get("text") or "").strip()
+        reply_token = event.get("replyToken", "")
+        source = event.get("source", {})
+        user_id = source.get("userId", "")
+        target_id = source.get("groupId") or source.get("roomId") or user_id
+        if not target_id:
+            continue
+
+        cmd = normalize_cmd(raw_text)
+
+        if cmd == "rtfresh":
+            if not check_and_mark_cooldown(target_id, "rtfresh"):
+                continue
+            send_text_only(target_id, build_rtfresh_links_messages(), reply_token=reply_token)
+            continue
+
+        if cmd == "rtngay":
+            if not check_and_mark_cooldown(target_id, "rtngay"):
+                continue
+            send_text_only(target_id, build_rtngay_links_message(), reply_token=reply_token)
+            continue
+
+        if cmd == "rtthang":
+            if not check_and_mark_cooldown(target_id, "rtthang"):
+                continue
+            send_text_only(target_id, build_rtthang_links_message(), reply_token=reply_token)
+            continue
+
+        view_target = resolve_view_target(raw_text)
+        if view_target:
+            cmd_clean, title, view_key = view_target
+            if not check_and_mark_cooldown(target_id, cmd_clean):
+                continue
+            ver = now_vn().strftime("%Y%m%d%H%M%S")
+            send_single_link_message(target_id, title, build_view_url(view_key, ver), reply_token=reply_token)
+
+    return "OK", 200
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5050))
+    app.run(host="0.0.0.0", port=port)

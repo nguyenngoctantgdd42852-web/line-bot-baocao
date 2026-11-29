@@ -6,7 +6,7 @@ import unicodedata
 from datetime import datetime, timezone, timedelta
 
 import requests
-from flask import Flask, request, send_from_directory
+from flask import Flask, Response, request, send_from_directory
 
 VN_TZ = timezone(timedelta(hours=7))
 
@@ -120,6 +120,26 @@ def _github_headers() -> dict:
     return headers
 
 
+def _fetch_github_bytes(
+    repo_path: str,
+    owner: str = REPO_OWNER,
+    repo: str = REPO_NAME,
+    branch: str = REPO_BRANCH,
+):
+    clean_path = str(repo_path or "").strip().lstrip("/")
+    if not clean_path:
+        return None
+    url = f"https://api.github.com/repos/{owner}/{repo}/contents/{clean_path}?ref={branch}"
+    try:
+        resp = requests.get(url, headers=_github_headers(), timeout=25)
+        if resp.status_code == 200 and resp.content:
+            return resp.content
+        print(f"[GH FETCH] status={resp.status_code} owner={owner} repo={repo} path={clean_path}")
+    except Exception as e:
+        print(f"[GH FETCH ERR] owner={owner} repo={repo} path={clean_path}: {e}")
+    return None
+
+
 def sync_dashboard_from_github(
     repo_path: str,
     local_filename: str,
@@ -127,17 +147,50 @@ def sync_dashboard_from_github(
     repo: str = REPO_NAME,
     branch: str = REPO_BRANCH,
 ):
-    url = f"https://api.github.com/repos/{owner}/{repo}/contents/{repo_path}?ref={branch}"
+    data = _fetch_github_bytes(repo_path, owner=owner, repo=repo, branch=branch)
+    if data:
+        local_path = os.path.join(STATIC_DIR, local_filename)
+        os.makedirs(os.path.dirname(local_path), exist_ok=True)
+        with open(local_path, "wb") as f:
+            f.write(data)
+        return local_path
+    return None
+
+
+def _find_matching_store_repo_path(
+    skey: str,
+    folder: str,
+    owner: str,
+    repo: str,
+    branch: str,
+):
+    """Tìm file ảnh khớp nhất trong thư mục stores/ trên GitHub nếu tên exact không trùng."""
+    api_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{folder}?ref={branch}"
     try:
-        resp = requests.get(url, headers=_github_headers(), timeout=25)
-        if resp.status_code == 200 and resp.content:
-            local_path = os.path.join(STATIC_DIR, local_filename)
-            os.makedirs(os.path.dirname(local_path), exist_ok=True)
-            with open(local_path, "wb") as f:
-                f.write(resp.content)
-            return local_path
-    except Exception:
-        pass
+        resp = requests.get(
+            api_url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                **({"Authorization": f"Bearer {GITHUB_TOKEN}"} if GITHUB_TOKEN else {}),
+            },
+            timeout=20,
+        )
+        if resp.status_code != 200:
+            return None
+        entries = resp.json() or []
+        norm_target = normalize_cmd(skey)
+        for item in entries:
+            if not isinstance(item, dict) or item.get("type") != "file":
+                continue
+            fname = str(item.get("name") or "")
+            if not fname.lower().endswith(IMAGE_EXTS):
+                continue
+            stem_norm = normalize_cmd(os.path.splitext(fname)[0])
+            if norm_target and (norm_target == stem_norm or norm_target in stem_norm):
+                return str(item.get("path") or f"{folder}/{fname}").lstrip("/")
+    except Exception as e:
+        print(f"[GH LIST ERR] {folder}: {e}")
     return None
 
 
@@ -147,13 +200,12 @@ def _fetch_github_json(
     repo: str,
     branch: str,
 ):
-    url = f"https://api.github.com/repos/{owner}/{repo}/contents/{repo_path}?ref={branch}"
-    try:
-        resp = requests.get(url, headers=_github_headers(), timeout=20)
-        if resp.status_code == 200 and resp.text:
-            return json.loads(resp.text)
-    except Exception:
-        pass
+    data = _fetch_github_bytes(repo_path, owner=owner, repo=repo, branch=branch)
+    if data:
+        try:
+            return json.loads(data.decode("utf-8"))
+        except Exception:
+            pass
     return None
 
 
@@ -199,15 +251,11 @@ def _get_github_file_last_commit_dt_vn(
         sidecar_candidates = list(extra_sidecars) + sidecar_candidates
 
     for cand in sidecar_candidates:
-        try:
-            url = f"https://api.github.com/repos/{owner}/{repo}/contents/{cand}?ref={branch}"
-            resp = requests.get(url, headers=_github_headers(), timeout=15)
-            if resp.status_code == 200 and resp.text:
-                parsed = _extract_ddmm_hhmm_from_text(resp.text)
-                if parsed:
-                    return parsed
-        except Exception:
-            pass
+        data = _fetch_github_bytes(cand, owner=owner, repo=repo, branch=branch)
+        if data:
+            parsed = _extract_ddmm_hhmm_from_text(data.decode("utf-8", errors="ignore"))
+            if parsed:
+                return parsed
 
     try:
         commits_url = f"https://api.github.com/repos/{owner}/{repo}/commits"
@@ -270,10 +318,6 @@ def _fresh_store_slug_from_name(store_name: str, store_code=None) -> str:
 
 
 def get_fresh_stores_catalog():
-    """
-    Lấy danh sách siêu thị Fresh từ summary_fresh.json trên repo Fresh,
-    trả về list các dict: {key, label, repo_path, local_filename, view_key}
-    """
     summary = _fetch_github_json(
         "summary_fresh.json",
         owner=FRESH_REPO_OWNER,
@@ -314,7 +358,6 @@ def get_fresh_stores_catalog():
         if entries:
             return entries
 
-    # Dự phòng nếu chưa có summary_fresh.json
     fallback = []
     for skey, sname in STORE_NAMES.items():
         rel_p = f"{FRESH_STORE_FOLDER}/{skey}.png"
@@ -519,7 +562,7 @@ def render_dashboard_viewer_html(title: str, img_url: str, key_or_area: str, ver
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{title}</title>
   <style>
-- {{ box-sizing: border-box; }}
+    * {{ box-sizing: border-box; }}
     body {{
       margin: 0;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
@@ -737,6 +780,27 @@ def serve_static(filename):
     return resp
 
 
+@app.route("/fresh/raw", methods=["GET"])
+def fresh_raw_image():
+    rel_path = (request.args.get("path") or "").strip().lstrip("/")
+    if not rel_path or ".." in rel_path:
+        return Response("Bad path", status=400)
+    data = _fetch_github_bytes(
+        rel_path,
+        owner=FRESH_REPO_OWNER,
+        repo=FRESH_REPO_NAME,
+        branch=FRESH_REPO_BRANCH,
+    )
+    if not data:
+        return Response("Image not found on GitHub", status=404)
+    return Response(
+        data,
+        status=200,
+        mimetype="image/png",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
+
+
 @app.route("/view/<target_key>", methods=["GET"])
 def view_dashboard(target_key):
     key_clean = resolve_store_key(target_key)
@@ -799,10 +863,25 @@ def view_dashboard(target_key):
         owner, repo, branch = REPO_OWNER, REPO_NAME, REPO_BRANCH
 
     local_path = os.path.join(STATIC_DIR, local_filename)
-    sync_dashboard_from_github(repo_path, local_filename, owner=owner, repo=repo, branch=branch)
+    synced = sync_dashboard_from_github(repo_path, local_filename, owner=owner, repo=repo, branch=branch)
 
-    if os.path.exists(local_path):
+    if not synced and key_clean.startswith("fresh") and active_key != "fresh_khuvuc":
+        skey_fb = active_key[len("fresh_"):]
+        found_path = _find_matching_store_repo_path(
+            skey_fb,
+            folder=FRESH_STORE_FOLDER,
+            owner=owner,
+            repo=repo,
+            branch=branch,
+        )
+        if found_path:
+            repo_path = found_path
+            synced = sync_dashboard_from_github(repo_path, local_filename, owner=owner, repo=repo, branch=branch)
+
+    if synced and os.path.exists(local_path) and os.path.getsize(local_path) > 0:
         img_url = f"/static/{local_filename}?v={ver}"
+    elif key_clean.startswith("fresh"):
+        img_url = f"/fresh/raw?path={repo_path}&v={ver}"
     else:
         img_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{repo_path}?v={ver}"
 

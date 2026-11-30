@@ -540,11 +540,11 @@ def build_rtbaocaotonghop_message() -> str:
 
     return (
         "Hi Team !\n"
-        "TÂN Cập Nhật Báo Cáo Tổng Hợp Khu Vực Và Siêu Thị Nhé !\n"
+        "TÂN Cập Nhật Báo Cáo Tổng Hợp Khu Vực Và Siêu Thị Nhé !\n\n"
         "1. BÁO CÁO REALTIME DOANH THU NGÀY\n"
-        f"- Link KHU VỰC ( Chọn ST muốn xem trong link) : {link_ngay_kv}\n"
+        f"- Link KHU VỰC ( Chọn ST muốn xem trong link) : {link_ngay_kv}\n\n"
         "2. BÁO CÁO REALTIME DOANH THU THÁNG\n"
-        f"- Link KHU VỰC ( Chọn ST muốn xem trong link) : {link_thang_kv}\n"
+        f"- Link KHU VỰC ( Chọn ST muốn xem trong link) : {link_thang_kv}\n\n"
         "3. BÁO CÁO HIỆU QUẢ FRESH\n"
         f"- Link KHU VỰC ( Chọn ST muốn xem trong link) : {link_fresh_kv}"
     )

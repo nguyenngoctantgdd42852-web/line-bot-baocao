@@ -539,7 +539,8 @@ def build_rtbaocaotonghop_message() -> str:
     link_fresh_kv = build_view_url("fresh_khuvuc", ver)
 
     return (
-        "Tân cập nhật tổng hợp báo cáo khu vực và siêu thị :\n"
+        "Hi Team !\n"
+        "TÂN Cập Nhật Báo Cáo Tổng Hợp Khu Vực Và Siêu Thị Nhé !\n"
         "1. BÁO CÁO REALTIME DOANH THU NGÀY\n"
         f"- Link KHU VỰC ( Chọn ST muốn xem trong link) : {link_ngay_kv}\n"
         "2. BÁO CÁO REALTIME DOANH THU THÁNG\n"

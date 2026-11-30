@@ -532,6 +532,23 @@ def build_rtfresh_links_messages() -> list:
     return chunks[:5]
 
 
+def build_rtbaocaotonghop_message() -> str:
+    ver = now_vn().strftime("%Y%m%d%H%M%S")
+    link_ngay_kv = build_view_url("khuvuc", ver)
+    link_thang_kv = build_view_url("thang_khuvuc", ver)
+    link_fresh_kv = build_view_url("fresh_khuvuc", ver)
+
+    return (
+        "Tân cập nhật tổng hợp báo cáo khu vực và siêu thị :\n"
+        "1. BÁO CÁO REALTIME DOANH THU NGÀY\n"
+        f"- Link KHU VỰC ( Chọn ST muốn xem trong link) : {link_ngay_kv}\n"
+        "2. BÁO CÁO REALTIME DOANH THU THÁNG\n"
+        f"- Link KHU VỰC ( Chọn ST muốn xem trong link) : {link_thang_kv}\n"
+        "3. BÁO CÁO HIỆU QUẢ FRESH\n"
+        f"- Link KHU VỰC ( Chọn ST muốn xem trong link) : {link_fresh_kv}"
+    )
+
+
 def render_dashboard_viewer_html(title: str, img_url: str, key_or_area: str, ver: str) -> str:
     is_fresh = str(key_or_area).startswith("fresh")
     is_month = str(key_or_area).startswith("thang")
@@ -910,6 +927,12 @@ def webhook():
             continue
 
         cmd = normalize_cmd(raw_text)
+
+        if cmd == "rtbaocaotonghop":
+            if not check_and_mark_cooldown(target_id, "rtbaocaotonghop"):
+                continue
+            send_text_only(target_id, build_rtbaocaotonghop_message(), reply_token=reply_token)
+            continue
 
         if cmd == "rtfresh":
             if not check_and_mark_cooldown(target_id, "rtfresh"):
